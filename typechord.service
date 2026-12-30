@@ -1,0 +1,18 @@
+[Unit]
+Description=typechord: turns typing into music
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service pipewire-pulse.service
+
+[Service]
+ExecStart=%h/.local/bin/typechord
+Restart=on-failure
+RestartSec=3
+# Local sockets and udev only: it cannot open a network connection.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+NoNewPrivileges=yes
+# Never write its memory to disk, by crash dump or swap.
+LimitCORE=0
+MemorySwapMax=0
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,233 @@
+#include <linux/input.h>
+#include <pty.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "desktop.h"
+#include "input.h"
+#include "keys.h"
+#include "presets.h"
+#include "privacy.h"
+
+static int failures = 0;
+
+static void check(bool ok, const char* what) {
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+static void testKeys() {
+    KeyDecoder keys("us");
+    check(keys.ok(), "us layout loads");
+    const auto tap = [&](int code) {
+        const KeyAction a = keys.handle(code, 1);
+        check(keys.handle(code, 0).kind == KeyAction::None, "releasing a key does nothing");
+        return a;
+    };
+    const auto types = [&](int code, char c) {
+        const KeyAction a = tap(code);
+        return a.kind == KeyAction::Type && a.c == c;
+    };
+    check(types(KEY_A, 'a'), "a");
+    check(types(KEY_SPACE, ' '), "space");
+    check(types(KEY_ENTER, '\n'), "enter");
+    check(types(KEY_KPENTER, '\n'), "keypad enter");
+    check(types(KEY_DOT, '.'), "dot");
+    check(tap(KEY_BACKSPACE).kind == KeyAction::Backspace, "backspace");
+    check(tap(KEY_LEFT).kind == KeyAction::Reset, "arrow");
+    check(tap(KEY_TAB).kind == KeyAction::Reset, "tab");
+    check(tap(KEY_F5).kind == KeyAction::None, "function key");
+
+    keys.handle(KEY_A, 1);
+    check(keys.handle(KEY_A, 2).kind == KeyAction::None, "held letter does not repeat");
+    keys.handle(KEY_A, 0);
+    keys.handle(KEY_BACKSPACE, 1);
+    check(keys.handle(KEY_BACKSPACE, 2).kind == KeyAction::Backspace, "held backspace repeats");
+    keys.handle(KEY_BACKSPACE, 0);
+
+    keys.handle(KEY_LEFTSHIFT, 1);
+    check(keys.handle(KEY_LEFTSHIFT, 2).kind == KeyAction::None, "shift alone");
+    check(types(KEY_A, 'A'), "shift+a");
+    check(types(KEY_SLASH, '?'), "question mark");
+    check(types(KEY_1, '!'), "exclamation mark");
+    keys.handle(KEY_LEFTSHIFT, 0);
+
+    for (const int mod : {KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_LEFTMETA}) {
+        keys.handle(mod, 1);
+        check(tap(KEY_C).kind == KeyAction::None, "shortcut is ignored");
+        keys.handle(mod, 0);
+    }
+    keys.handle(KEY_LEFTCTRL, 1);
+    check(tap(KEY_BACKSPACE).kind == KeyAction::Reset, "ctrl+backspace");
+    keys.handle(KEY_LEFTALT, 1);
+    check(tap(KEY_M).kind == KeyAction::None, "ctrl+alt+m is not the mute key");
+    keys.handle(KEY_LEFTSHIFT, 1);
+    check(tap(KEY_M).kind == KeyAction::ToggleMute, "ctrl+alt+shift+m");
+    check(tap(KEY_S).kind == KeyAction::NextInstrument, "ctrl+alt+shift+s");
+    check(tap(KEY_E).kind == KeyAction::NextEffect, "ctrl+alt+shift+e");
+    check(tap(KEY_K).kind == KeyAction::NextScale, "ctrl+alt+shift+k");
+    check(tap(KEY_J).kind == KeyAction::PreviousScale, "ctrl+alt+shift+j");
+    check(tap(KEY_R).kind == KeyAction::Defaults, "ctrl+alt+shift+r");
+    check(tap(KEY_A).kind == KeyAction::PreviousInstrument, "ctrl+alt+shift+a");
+    check(tap(KEY_W).kind == KeyAction::PreviousEffect, "ctrl+alt+shift+w");
+    check(tap(KEY_Q).kind == KeyAction::None, "ctrl+alt+shift+q does nothing");
+    KeyAction preset = keys.handle(KEY_2, 1);
+    check(preset.kind == KeyAction::PresetDown && preset.slot == 2, "ctrl+alt+shift+2 down");
+    check(keys.handle(KEY_2, 2).kind == KeyAction::None, "holding it does not repeat");
+    for (const int mod : {KEY_LEFTCTRL, KEY_LEFTALT, KEY_LEFTSHIFT})
+        keys.handle(mod, 0);
+    preset = keys.handle(KEY_2, 0);
+    check(preset.kind == KeyAction::PresetUp && preset.slot == 2, "2 up, after the modifiers");
+    check(types(KEY_2, '2'), "2 is an ordinary key again");
+    check(types(KEY_M, 'm'), "m after releasing modifiers");
+
+    KeyDecoder german("de");
+    const KeyAction z = german.handle(KEY_Y, 1);
+    check(z.kind == KeyAction::Type && z.c == 'z', "layout is respected");
+}
+
+static void testFocus() {
+    unsetenv("NIRI_SOCKET");
+    NiriFocus niri;
+    check(niri.fd() == -1 && niri.window() == -1, "no niri");
+    niri.handleLine(R"({"WindowsChanged":{"windows":[
+        {"id":3,"title":"\"is_focused\":true","app_id":"Alacritty","is_focused":true},
+        {"id":4,"title":"x","app_id":"org.keepassxc.KeePassXC","is_focused":false}]}})");
+    check(niri.window() == 3 && niri.app() == "Alacritty", "initial focus");
+    niri.handleLine(R"({"WindowFocusChanged":{"id":4}})");
+    check(niri.app() == "org.keepassxc.KeePassXC", "focus moves");
+    niri.handleLine(R"({"WindowFocusChanged":{"id":null}})");
+    check(niri.window() == -1, "focus lost");
+    niri.handleLine(
+        R"({"WindowOpenedOrChanged":{"window":{"id":9,"title":"n","app_id":null,"is_focused":true}}})");
+    check(niri.window() == 9 && niri.app().empty(), "new window without an app ID");
+    niri.handleLine(R"({"WindowClosed":{"id":9}})");
+    check(niri.window() == -1, "focused window closed");
+    niri.handleLine("not json");
+    niri.handleLine(R"({"SomethingNew":{"id":1}})");
+    check(niri.window() == -1, "unknown events ignored");
+}
+
+static void testReading() {
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) == 0, "socketpair");
+    Keyboards keyboards;
+    keyboards.adopt(pair[0]);
+    std::string log;
+    const auto send = [&](std::vector<std::array<int, 3>> list) {
+        for (const auto& [type, code, value] : list) {
+            input_event e{};
+            e.type = static_cast<unsigned short>(type);
+            e.code = static_cast<unsigned short>(code);
+            e.value = value;
+            check(write(pair[1], &e, sizeof e) == sizeof e, "write event");
+        }
+        log.clear();
+        keyboards.dispatch(pair[0], [&](int code, int value) {
+            log += std::to_string(code) + (value ? "+" : "-");
+        });
+    };
+    send({{EV_KEY, 30, 1}, {EV_SYN, SYN_REPORT, 0}, {EV_KEY, 30, 0}, {EV_SYN, SYN_REPORT, 0}});
+    check(log == "30+30-", "press and release");
+    send({{EV_KEY, 29, 1}, {EV_SYN, SYN_DROPPED, 0}, {EV_KEY, 31, 1}, {EV_SYN, SYN_REPORT, 0},
+          {EV_KEY, 32, 1}, {EV_SYN, SYN_REPORT, 0}});
+    check(log == "29+29-32+", "dropped events let go of held keys");
+    const size_t before = keyboards.count();
+    close(pair[1]);
+    send({});
+    check(log == "32-" && keyboards.count() == before - 1, "unplugging lets go of held keys");
+}
+
+// Runs a child in its own terminal with the given modes and asks PromptWatch.
+static bool promptSeen(bool echo, bool lines) {
+    int master;
+    const pid_t child = forkpty(&master, nullptr, nullptr, nullptr);
+    if (child == 0) {
+        termios t;
+        tcgetattr(0, &t);
+        t.c_lflag = (t.c_lflag & ~static_cast<tcflag_t>(ECHO | ICANON)) | (echo ? ECHO : 0) |
+                    (lines ? ICANON : 0);
+        tcsetattr(0, TCSANOW, &t);
+        check(write(1, "x", 1) == 1, "child ready");
+        pause();
+        _exit(0);
+    }
+    char c;
+    check(child > 0 && read(master, &c, 1) == 1, "child terminal");
+    PromptWatch watch;
+    const bool seen = watch.active() && watch.active();
+    kill(child, SIGKILL);
+    waitpid(child, nullptr, 0);
+    close(master);
+    return seen;
+}
+
+static void testPrompts() {
+    if (PromptWatch().active()) {
+        std::printf("a real password prompt is open, skipping the prompt test\n");
+        return;
+    }
+    check(promptSeen(false, true), "password prompt is seen");
+    check(!promptSeen(true, true), "ordinary program is not a prompt");
+    check(!promptSeen(false, false), "shell or editor is not a prompt");
+    check(!PromptWatch().active(), "nothing left once the prompt has gone");
+}
+
+static void testWipe() {
+    std::string secret = "a word long enough to live on the heap";
+    const char* where = secret.data();
+    const size_t size = secret.size();
+    wipe(secret);
+    check(secret.empty() && secret.data() == where, "wipe empties in place");
+    check(std::all_of(where, where + size, [](char c) { return c == 0; }), "wipe overwrites");
+}
+
+static void testPresets() {
+    char dir[] = "/tmp/typechord-test-XXXXXX";
+    check(mkdtemp(dir) != nullptr, "temporary folder");
+    setenv("XDG_STATE_HOME", dir, 1); // never the user's real presets
+    const auto same = [](int slot, Instrument i, Effect e, const char* scale) {
+        const auto p = loadPreset(slot);
+        return p && p->instrument == i && p->effect == e && p->scale->name == scale;
+    };
+    check(!loadPreset(1), "empty at first");
+    check(savePreset(2, {Instrument::Glass, Effect::Cathedral, findScale("hirajoshi")}), "save 2");
+    check(savePreset(3, {Instrument::Chip, Effect::None, findScale("blues")}), "save 3");
+    check(same(2, Instrument::Glass, Effect::Cathedral, "hirajoshi"), "load 2");
+    check(same(3, Instrument::Chip, Effect::None, "blues"), "load 3");
+    check(!loadPreset(1), "1 is still empty");
+    check(savePreset(2, {Instrument::Flute, Effect::Echo, findScale("dorian")}), "overwrite 2");
+    check(same(2, Instrument::Flute, Effect::Echo, "dorian"), "2 was replaced");
+    check(same(3, Instrument::Chip, Effect::None, "blues"), "3 was left alone");
+    check(!savePreset(4, {Instrument::Flute, Effect::Echo, findScale("dorian")}) &&
+              !loadPreset(0) && !loadPreset(4),
+          "only three slots");
+    std::ofstream(std::string(dir) + "/typechord/presets") << "1 = kazoo echo dorian\nrubbish\n";
+    check(!loadPreset(1), "a damaged file is ignored");
+    std::filesystem::remove_all(dir);
+}
+
+int main() {
+    testPresets();
+    testKeys();
+    testFocus();
+    testReading();
+    testPrompts();
+    testWipe();
+    std::printf("%d failures\n", failures);
+    return failures ? 1 : 0;
+}
