@@ -1,6 +1,8 @@
 # typechord
 
-Turns typing into music, in any window. Pieces of a word (`at`, `ta`, `ck`) play melody notes as you type, and finishing the word plays a chord built from them.
+**Your words have a sound.** typechord turns each word you type into a melody and a chord, in any window on Linux.
+
+Pieces of a word (`at`, `ta`, `ck`) play melody notes as you type, and finishing the word plays a chord built from them. The same word keeps the same musical shape, and ending a sentence can move the music to a new key.
 
 ## Build and test
 Linux only for now. Needs a C++20 compiler (GCC 13 or newer is tested) and CMake 3.25+.
@@ -106,5 +108,8 @@ The notes after `#` above are only explanations. In the real file, comments must
 - `synth`: instruments and effects. `audio`: hands them to SDL.
 - `app`: what each key and command does, muting, presets.
 - `platform/linux`: everything that only works on Linux: keyboards, layout, active window, lock screen, password prompts, main loop. Another system needs its own folder that implements `platform.h` and `paths.h`.
+
+## License
+MIT, see [LICENSE](LICENSE).
 
 `data/words.txt` is the top 20,000 words of Peter Norvig's `count_1w.txt` (https://norvig.com/ngrams/), plus a few programming keywords.
