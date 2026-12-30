@@ -4,8 +4,8 @@
 #include <sstream>
 
 static const char kVocab[] = {
-#embed "../data/vocab.txt"
-    , 0};
+#include "vocab.inc" // data/vocab.txt as numbers, made by CMake
+    0};
 
 Tokenizer::Tokenizer() {
     std::istringstream in(kVocab);

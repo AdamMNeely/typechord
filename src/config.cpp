@@ -7,6 +7,8 @@
 #include <iostream>
 #include <sstream>
 
+#include "paths.h"
+
 static std::string trim(const std::string& s) {
     const auto a = s.find_first_not_of(" \t\r");
     return a == std::string::npos ? "" : s.substr(a, s.find_last_not_of(" \t\r") - a + 1);
@@ -87,13 +89,7 @@ Config loadConfig() {
     Config config;
     config.engine.home = {0, findScale("major-pentatonic")};
 
-    std::string path;
-    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg)
-        path = xdg;
-    else if (const char* home = std::getenv("HOME"))
-        path = std::string(home) + "/.config";
-    path += "/typechord/config";
-
+    const auto path = configFolder() / "config";
     std::ifstream in(path);
     std::string line;
     for (int n = 1; std::getline(in, line); ++n) {
@@ -106,7 +102,7 @@ Config loadConfig() {
                 ? "expected name = value"
                 : applySetting(config, trim(line.substr(0, eq)), trim(line.substr(eq + 1)));
         if (!error.empty())
-            std::cerr << path << ":" << n << ": " << error << "\n";
+            std::cerr << path.string() << ":" << n << ": " << error << "\n";
     }
     return config;
 }

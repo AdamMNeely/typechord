@@ -4,7 +4,7 @@ PartOf=graphical-session.target
 After=graphical-session.target pipewire.service pipewire-pulse.service
 
 [Service]
-ExecStart=%h/.local/bin/typechord
+ExecStart="@CMAKE_INSTALL_PREFIX@/bin/typechord"
 Restart=on-failure
 RestartSec=3
 # Local sockets and udev only: it cannot open a network connection.

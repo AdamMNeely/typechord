@@ -4,8 +4,8 @@
 #include <sstream>
 
 static const char kWords[] = {
-#embed "../data/words.txt"
-    , 0};
+#include "words.inc" // data/words.txt as numbers, made by CMake
+    0};
 
 Predictor::Predictor(const Tokenizer& tokenizer) {
     std::istringstream in(kWords);

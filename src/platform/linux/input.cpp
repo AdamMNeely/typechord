@@ -1,4 +1,4 @@
-#include "input.h"
+#include "platform/linux/input.h"
 
 #include <fcntl.h>
 #include <libevdev/libevdev.h>

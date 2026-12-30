@@ -2,19 +2,15 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 
+#include "paths.h"
+
 using Slots = std::array<std::optional<Preset>, kPresets>;
 
-static std::filesystem::path presetFile() {
-    if (const char* state = std::getenv("XDG_STATE_HOME"); state && *state)
-        return std::filesystem::path(state) / "typechord/presets";
-    const char* home = std::getenv("HOME");
-    return std::filesystem::path(home ? home : "") / ".local/state/typechord/presets";
-}
+static std::filesystem::path presetFile() { return stateFolder() / "presets"; }
 
 static Slots readAll() {
     Slots slots;

@@ -1,10 +1,5 @@
-#include <poll.h>
-#include <termios.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cmath>
-#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -12,9 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "audio.h"
-#include "config.h"
-#include "daemon.h"
+#include "app.h"
+#include "platform.h"
 
 static const char* kUsage = R"(typechord - turns typing into music
 
@@ -128,69 +122,9 @@ static int renderWav(WordAccumulator& engine, Synth& synth, const std::string& p
     return 0;
 }
 
-static volatile std::sig_atomic_t gQuit = 0;
-
-static int tty(WordAccumulator& engine, Synth& synth, bool log) {
-    termios saved;
-    if (tcgetattr(STDIN_FILENO, &saved) != 0) {
-        std::cerr << "--tty needs a terminal\n";
-        return 1;
-    }
-    if (const auto error = startAudio(synth); !error.empty()) {
-        std::cerr << "audio: " << error << "\n";
-        stopAudio();
-        return 1;
-    }
-    struct sigaction action {};
-    action.sa_handler = [](int) { gQuit = 1; };
-    sigaction(SIGINT, &action, nullptr);
-    sigaction(SIGTERM, &action, nullptr);
-
-    termios raw = saved;
-    raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
-    tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-    std::cout << "Type to play. Ctrl+C quits.\n" << std::flush;
-
-    while (!gQuit) {
-        char bytes[64];
-        const ssize_t n = read(STDIN_FILENO, bytes, sizeof bytes);
-        if (n <= 0)
-            break;
-        if (bytes[0] == 27) { // Esc, arrows and other escape sequences
-            engine.reset();
-            continue;
-        }
-        for (ssize_t i = 0; i < n; ++i) {
-            const char c = bytes[i];
-            std::vector<SoundEvent> events;
-            if (c == 4) { // Ctrl+D
-                gQuit = 1;
-            } else if (c == 127) {
-                if (!engine.buffer().empty() || !log)
-                    std::cout << "\b \b";
-                events = engine.backspace();
-            } else if (c == '\n' || (c >= 32 && c < 127)) {
-                std::cout << c;
-                events = engine.type(c);
-            } else if (c == 8 || c == 23 || c == '\t') { // Ctrl+Backspace, Ctrl+W, Tab
-                engine.reset();
-            }
-            for (const auto& e : events)
-                synth.play(e);
-            if (log && hasChord(events))
-                std::cout << (c == '\n' ? "" : "\n") << "  " << describe(engine.report()) << "\n";
-        }
-        std::cout << std::flush;
-    }
-    tcsetattr(STDIN_FILENO, TCSANOW, &saved);
-    stopAudio();
-    std::cout << "\n";
-    return 0;
-}
-
 int main(int argc, char** argv) {
-    if (argc == 2 && isCommand(argv[1]))
-        return sendCommand(argv[1]);
+    if (const int command = argc == 2 ? commandIndex(argv[1]) : -1; command >= 0)
+        return sendCommand(command);
 
     Config config = loadConfig();
     std::string mode;
@@ -232,31 +166,19 @@ int main(int argc, char** argv) {
         return demo(engine, args.empty() ? "" : args[0]);
     if (mode == "--render" && args.size() == 2)
         return renderWav(engine, synth, args[0], args[1]);
+    WordLogger logger;
+    if (log)
+        logger = [](const WordReport& r) { std::cout << describe(r) << std::endl; };
     if (mode == "--tty" && args.empty())
-        return tty(engine, synth, log);
+        return runTerminal(engine, synth, logger);
     if (mode.empty()) {
-        if (log && !isatty(STDOUT_FILENO)) {
+        if (log && !outputIsTerminal()) {
             std::cerr << "--log only works in a terminal, so typed words never end up in a file "
                          "or the system journal\n";
             return 2;
         }
-        WordLogger logger;
-        if (log)
-            logger = [](const WordReport& r) { std::cout << describe(r) << std::endl; };
-        // Keys typed into this terminal would be echoed in the middle of the log.
-        termios saved;
-        const bool hideTyping = log && tcgetattr(STDIN_FILENO, &saved) == 0;
-        if (hideTyping) {
-            termios quiet = saved;
-            // Not ECHO alone: that is how password prompts look, and we would
-            // silence ourselves.
-            quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON);
-            tcsetattr(STDIN_FILENO, TCSANOW, &quiet);
-        }
-        const int result = runDaemon(engine, synth, config, logger);
-        if (hideTyping)
-            tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved); // also drops what was typed meanwhile
-        return result;
+        App app(engine, synth, config, logger);
+        return runDaemon(app, config);
     }
     std::cerr << kUsage;
     return 2;

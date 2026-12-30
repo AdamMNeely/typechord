@@ -1,25 +1,24 @@
 #include <linux/input.h>
+#include <poll.h>
 #include <pty.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <array>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
 
-#include "desktop.h"
-#include "input.h"
-#include "keys.h"
-#include "presets.h"
-#include "privacy.h"
+#include "platform/linux/focus.h"
+#include "platform/linux/input.h"
+#include "platform/linux/keys.h"
+#include "platform/linux/prompts.h"
 
 static int failures = 0;
 
@@ -100,8 +99,42 @@ static void testKeys() {
     check(z.kind == KeyAction::Type && z.c == 'z', "layout is respected");
 }
 
-static void testFocus() {
-    unsetenv("NIRI_SOCKET");
+static void testSway() {
+    constexpr uint32_t tree = 4;
+    SwayFocus sway;
+    check(sway.fd() == -1 && sway.window() == -1, "no sway");
+    sway.handleMessage(tree, R"({"id":1,"type":"root","focused":false,"nodes":[
+        {"id":2,"type":"workspace","focused":false,"nodes":[
+            {"id":5,"type":"con","focused":false,"app_id":"foot","nodes":[]}],
+         "floating_nodes":[
+            {"id":6,"type":"floating_con","focused":true,"app_id":null,
+             "window_properties":{"class":"KeePassXC"}}]}]})");
+    check(sway.window() == 6 && sway.app() == "KeePassXC", "floating X11 window has focus");
+    sway.handleMessage(tree, R"({"id":1,"type":"root","nodes":[
+        {"id":5,"type":"con","focused":true,"app_id":"foot"}]})");
+    check(sway.window() == 5 && sway.app() == "foot", "Wayland window has focus");
+    sway.handleMessage(tree, R"({"id":1,"type":"root","nodes":[
+        {"id":2,"type":"workspace","focused":true,"nodes":[]}]})");
+    check(sway.window() == -1 && sway.app().empty(), "an empty workspace is not a window");
+    sway.handleMessage(tree, "not json");
+}
+
+static void testHyprland() {
+    HyprlandFocus hyprland;
+    check(hyprland.fd() == -1 && hyprland.window() == -1, "no Hyprland");
+    hyprland.handleLine("activewindow>>kitty,notes, and more");
+    const long first = hyprland.window();
+    check(first >= 0 && hyprland.app() == "kitty", "window has focus");
+    hyprland.handleLine("activewindowv2>>55d0c0a0");
+    hyprland.handleLine("workspace>>2");
+    check(hyprland.window() == first, "other events change nothing");
+    hyprland.handleLine("activewindow>>org.keepassxc.KeePassXC,x");
+    check(hyprland.window() != first && hyprland.app() == "org.keepassxc.KeePassXC", "it moves");
+    hyprland.handleLine("activewindow>>,");
+    check(hyprland.window() == -1, "no window has focus");
+}
+
+static void testNiri() {
     NiriFocus niri;
     check(niri.fd() == -1 && niri.window() == -1, "no niri");
     niri.handleLine(R"({"WindowsChanged":{"windows":[
@@ -187,47 +220,60 @@ static void testPrompts() {
     check(!PromptWatch().active(), "nothing left once the prompt has gone");
 }
 
-static void testWipe() {
-    std::string secret = "a word long enough to live on the heap";
-    const char* where = secret.data();
-    const size_t size = secret.size();
-    wipe(secret);
-    check(secret.empty() && secret.data() == where, "wipe empties in place");
-    check(std::all_of(where, where + size, [](char c) { return c == 0; }), "wipe overwrites");
+static void testLockers() {
+    check(isLocker("swaylock") && isLocker("i3lock"), "lock screens are known");
+    check(!isLocker("swaylock-helper") && !isLocker("bash") && !isLocker(""), "others are not");
+    check(!LockerWatch().active(), "no lock screen is running");
+    const pid_t child = fork();
+    if (child == 0) {
+        prctl(PR_SET_NAME, "swaylock");
+        pause();
+        _exit(0);
+    }
+    usleep(100'000);
+    LockerWatch watch;
+    check(watch.active(), "a running lock screen is seen");
+    kill(child, SIGKILL);
+    waitpid(child, nullptr, 0);
+    check(!LockerWatch().active(), "and gone again");
 }
 
-static void testPresets() {
-    char dir[] = "/tmp/typechord-test-XXXXXX";
-    check(mkdtemp(dir) != nullptr, "temporary folder");
-    setenv("XDG_STATE_HOME", dir, 1); // never the user's real presets
-    const auto same = [](int slot, Instrument i, Effect e, const char* scale) {
-        const auto p = loadPreset(slot);
-        return p && p->instrument == i && p->effect == e && p->scale->name == scale;
-    };
-    check(!loadPreset(1), "empty at first");
-    check(savePreset(2, {Instrument::Glass, Effect::Cathedral, findScale("hirajoshi")}), "save 2");
-    check(savePreset(3, {Instrument::Chip, Effect::None, findScale("blues")}), "save 3");
-    check(same(2, Instrument::Glass, Effect::Cathedral, "hirajoshi"), "load 2");
-    check(same(3, Instrument::Chip, Effect::None, "blues"), "load 3");
-    check(!loadPreset(1), "1 is still empty");
-    check(savePreset(2, {Instrument::Flute, Effect::Echo, findScale("dorian")}), "overwrite 2");
-    check(same(2, Instrument::Flute, Effect::Echo, "dorian"), "2 was replaced");
-    check(same(3, Instrument::Chip, Effect::None, "blues"), "3 was left alone");
-    check(!savePreset(4, {Instrument::Flute, Effect::Echo, findScale("dorian")}) &&
-              !loadPreset(0) && !loadPreset(4),
-          "only three slots");
-    std::ofstream(std::string(dir) + "/typechord/presets") << "1 = kazoo echo dorian\nrubbish\n";
-    check(!loadPreset(1), "a damaged file is ignored");
-    std::filesystem::remove_all(dir);
+// `test_linux focus` prints what has focus on the real desktop for a few
+// seconds, to try out a window manager by hand or from tools/.
+static int showFocus() {
+    const auto focus = openFocusWatch();
+    if (!focus) {
+        std::printf("not supported\n");
+        return 1;
+    }
+    std::string last;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (std::chrono::steady_clock::now() < end) {
+        const std::string now = std::string(focus->name()) + ": " +
+                                (focus->window() < 0 ? "no window" : focus->app());
+        if (now != last)
+            std::printf("%s\n", now.c_str());
+        std::fflush(stdout);
+        last = now;
+        pollfd p{focus->fd(), POLLIN, 0};
+        if (poll(&p, 1, 100) > 0 && !focus->read())
+            return 1;
+    }
+    return 0;
 }
 
-int main() {
-    testPresets();
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "focus")
+        return showFocus();
+    for (const char* name : {"NIRI_SOCKET", "SWAYSOCK", "I3SOCK", "HYPRLAND_INSTANCE_SIGNATURE"})
+        unsetenv(name); // these tests must not talk to the real desktop
     testKeys();
-    testFocus();
+    testNiri();
+    testSway();
+    testHyprland();
     testReading();
     testPrompts();
-    testWipe();
+    testLockers();
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;
 }
